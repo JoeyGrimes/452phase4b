@@ -23,7 +23,6 @@ typedef struct SleepingProcess{
 
 } SleepingProcess;
 
-
 typedef struct Terminal{
     int write; // mailbox ID used as a lock so only one write happens on this terminal at a time
     int charMbox; // 1 slot mailbox holding the next character for the driver to send
@@ -33,10 +32,10 @@ typedef struct Terminal{
 } Terminal;
 
 typedef struct Disk{
-    int mbox;
-    int numberOfTracks;
-    int wakeMbox;
-    int currentPos;
+    int mbox; // 1 slot mailbox
+    int numberOfTracks; // filled by driver at startup
+    int wakeMbox; //Driver that blocks on when it has no requests
+    int currentPos; // track the disk head is on
 } Disk;
 
 typedef struct Request{
@@ -59,6 +58,7 @@ static int sleepRequests;
 static Terminal Terminals[4];
 static Disk Disks[2];
 static Request Requests[MAXPROC];
+
 /*
  * Name: clockHandler
  * purpose: Clock device driver process. Loops forever calling waitDevice() on the clock
@@ -95,8 +95,6 @@ int clockHandler(void *arg){
             }
             curr = next;
         }
-
-
     }
     return 0;
 }
@@ -136,11 +134,24 @@ void sleepHandler(USLOSS_Sysargs *args){
     args->arg4 = (void *)(long)0;
 }
 
+/*
+Name: diskHandler
+Purpose: The device driver process for one disk. Loops forever serving
+1 read or write request at a time. It uses C-SCAN to  choose the next
+request, which can be the lowest track at or past the current head, or the lowest
+track overall if nothing is ahead of the head. If a request goes past the end of a track,
+it looks to the next track and keeps going.
+
+Params: void *arg is the disk unit which can be (0-1)
+Returns: it never returns, 0 is here just to match the signature
+
+*/
 int diskHandler(void *arg){
     int diskIdx = (int)(long)arg;
     Disk *currDisk = &Disks[diskIdx];
     int status;
 
+    // This figures out how many tracks it has
     USLOSS_DeviceRequest req;
     req.opr  = USLOSS_DISK_TRACKS;
     req.reg1 = &currDisk->numberOfTracks;
@@ -151,12 +162,14 @@ int diskHandler(void *arg){
     MboxSend(currDisk->mbox, NULL, 0);
 
     while (1){
-        Request *closest = NULL;
-        Request *lowest = NULL;
+        Request *closest = NULL; // lowst track at or past the head
+        Request *lowest = NULL; // lowst track overall
 
+        // Look through every waiting request for this disk
         for (int i = 0; i < MAXPROC; i++){
             Request *scan = &Requests[i];
             if (scan->blocked && scan->diskID == diskIdx){
+
                 if (lowest == NULL || scan->track < lowest->track){
                     lowest = scan;
                 }
@@ -167,22 +180,27 @@ int diskHandler(void *arg){
             }
         }
 
+        // if nothing is ahead of th  head, we wrap around to the lower track
         Request *currReq = lowest;
         if (closest != NULL){
             currReq = closest;
         }
 
+        // No requests, so block until 1 arrives then scan again
         if (currReq == NULL){
             MboxRecv(currDisk->wakeMbox, NULL, 0);
             continue;
         }
 
+        // Move the head to the reqs starting track
         req.opr  = USLOSS_DISK_SEEK;
         req.reg1 = (void *)(long)currReq->track;
         req.reg2 = NULL;
+
         USLOSS_DeviceOutput(USLOSS_DISK_DEV, diskIdx, &req);
         waitDevice(USLOSS_DISK_DEV, diskIdx, &status);
         if (status == USLOSS_DEV_ERROR){
+            // Case for if the seek failed, rport the error and don't transfer anything
             currReq->status = status;
             currReq->blocked = 0;
             MboxSend(currReq->mbox, NULL, 0);
@@ -192,27 +210,34 @@ int diskHandler(void *arg){
         int curTrack = currReq->track;
         int curBlock = currReq->first;
 
+        // Transfering each block
         for (int j = 0; j < currReq->blocks; j++){
+            
             if (curBlock == 16){
-                curTrack++;
-                curBlock = 0;
-
-                req.opr  = USLOSS_DISK_SEEK;
-                req.reg1 = (void *)(long)curTrack;
+                // We are past the last block of this track, so look to the next one
+                req.opr = USLOSS_DISK_SEEK;
+                req.reg1 = (void *)(long)(curTrack + 1);
                 req.reg2 = NULL;
                 USLOSS_DeviceOutput(USLOSS_DISK_DEV, diskIdx, &req);
                 waitDevice(USLOSS_DISK_DEV, diskIdx, &status);
-                if (status == USLOSS_DEV_ERROR){
+
+                if (status == USLOSS_DEV_ERROR) {
+                    // Ran off the end of th  disk or the seek failed, stop here
                     currReq->status = status;
                     break;
                 }
+                curTrack++;
+                curBlock = 0;
             }
 
+            // read or write one block, each block is 512 bytes further into the buffer
             req.opr  = (currReq->function == 0) ? USLOSS_DISK_WRITE : USLOSS_DISK_READ;
             req.reg1 = (void *)(long)curBlock;
             req.reg2 = (char *)currReq->buffer + (j * 512);
             USLOSS_DeviceOutput(USLOSS_DISK_DEV, diskIdx, &req);
             waitDevice(USLOSS_DISK_DEV, diskIdx, &status);
+
+            // stop at the first error seen
             if (status == USLOSS_DEV_ERROR){
                 currReq->status = status;
                 break;
@@ -220,7 +245,9 @@ int diskHandler(void *arg){
             curBlock++;
         }
 
+        
         currDisk->currentPos = curTrack;
+        // Save the head position, take the req out of the queue and wake the caller
         currReq->blocked = 0;
         MboxSend(currReq->mbox, NULL, 0);
     }
@@ -382,10 +409,22 @@ void termReadHandler(USLOSS_Sysargs *args){
 }
 
 
+/*
+Name: kernelDiskSize
+Purpose: fetches the size of a disk. It will wait until the disk's driver has read the
+track count, and the message it recieves is sent back so other callers down the road
+can get through too
 
+Params: int disk is th  disk unit (0-1)
+long *sectorSize, set to the number of bytes in a block
+long *blocksPerTrack set to the number of blocks within a track
+long *numTracks is set to the number of tracks on th  disk
 
-
+Returns: None
+*/
 void kernelDiskSize(int disk, long *sectorSize, long *blocksPerTrack, long *numTracks){
+
+    // This waits until disk driver has the track count, and puts the message back for the next caller
     MboxRecv(Disks[disk].mbox, NULL, 0);
     MboxSend(Disks[disk].mbox, NULL, 0);
     *sectorSize = 512;
@@ -393,10 +432,26 @@ void kernelDiskSize(int disk, long *sectorSize, long *blocksPerTrack, long *numT
     *numTracks = Disks[disk].numberOfTracks;
 }
 
+/*
+Name: diskSizeHandler
+Purpose: system call handler for SYS_DISKSIZE. first checks the disk unit and
+looks up the size of that disk.
+
+Params: USLOSS_Sysargs *args, arg1 is the disk unit which can be (0-1)
+Returns nothing but we set args 1-4.
+
+arg1 is set to the block size in bytes
+arg2 is set to the blocks per track
+arg3 is set number of tracks
+arg4 is set to -1 or 0 depending on disk unit validity
+
+Returns: None
+*/
 void diskSizeHandler(USLOSS_Sysargs *args){
     int disk = (int)(long)args->arg1;
 
     if (disk != 0 && disk != 1){
+        // Only disks 0 and 1 exist
         args->arg4 = (void *)(long)-1;
         return;
     }
@@ -404,15 +459,32 @@ void diskSizeHandler(USLOSS_Sysargs *args){
     long sectorSize, blocksPerTrack, numTracks;
     kernelDiskSize(disk, &sectorSize, &blocksPerTrack, &numTracks);
 
+    // pass results back to user through syscall args
     args->arg1 = (void *)(long)sectorSize;
     args->arg2 = (void *)(long)blocksPerTrack;
     args->arg3 = (void *)(long)numTracks;
     args->arg4 = (void *)(long)0;
 }
 
+/*
+Name: kernelDiskOp
+Purpose: Performs one disk read or write. It fills in the calling process's entry
+in the request table, then wakes the disk's driver and blocks until the driver is done
+with the request
 
+Params: 
+void *diskBuffer is the memory to read into or write from
+int secotors is th  number of blocks to transfer
+int track is the starting track
+int first, the starting block in that track
+int disk, the disk unit (0-1)
+int function, 0 for write and 1 for read
 
+Returns 0 if the transfer worked and returns the disk status otherwide
+*/
 int kernelDiskOp(void *diskBuffer, int sectors, int track, int first, int disk, int function){
+
+    //each process to have its own entry, since one request at a time
     Request *req = &Requests[getpid() % MAXPROC];
 
     req->diskID = disk;
@@ -425,12 +497,29 @@ int kernelDiskOp(void *diskBuffer, int sectors, int track, int first, int disk, 
     req->blocked = 1;
     MboxCondSend(Disks[disk].wakeMbox, NULL, 0);
 
+    //block until the driver finishes THIS request
     MboxRecv(req->mbox, NULL, 0);
 
     return req->status;
 }
 
+/*
+Name: diskReadHandler
+Purpose: syscall handler for SYS_DISKREAD. it validates arguments and reads
+blocks from disk into the buffer.
 
+Params:
+USLOSS_Sysargs *args:
+arg1 is the buffer
+arg2 is th  number of blocks
+arg3 is the starting track
+arg4 is the starting block
+arg5 is the disk unit which can be (0-1)
+
+Returns nothing but sets arg1 or arg4 depending on the validitiy of the input and 
+if the transfer was successful
+
+*/
 void diskReadHandler(USLOSS_Sysargs *args){
 
     void *diskBuffer = args->arg1;
@@ -438,27 +527,49 @@ void diskReadHandler(USLOSS_Sysargs *args){
     int track = (int)(long)args->arg3;
     int first = (int)(long)args->arg4;
     int disk = (int)(long)args->arg5;
+
     if (diskBuffer == NULL || sectors <= 0 || track < 0 || first < 0 || first > 15 || disk < 0 || disk > 1){
+        // checking for bad arguments.
         args->arg4 = (void *)(long)-1;
         return;
     }
+
+    // This is the last argument, 1 means read
     int status = kernelDiskOp(diskBuffer, sectors, track, first, disk, 1);
     args->arg1 = (void *)(long)status;
     args->arg4 = (void *)(long)0;
 
 }
 
+/*
+Name: diskWriteHandler
+Purpose: syscall handler for SYS_DISKWRITE. validates the arguments and writes blocks
+from the buffer to the disk.
+
+Params: USLOSS_Sysargs *args:
+arg1 is the buffer
+arg2 is the number of blocks
+arg3 is the starting track
+arg4 is the starting block
+arg5 is the disk unit which van be (0-1)
+
+Returns: Nothing but args 4 and 1 are set depending on if th  transfer worked
+or the validity of the arguments
+*/
 void diskWriteHandler(USLOSS_Sysargs *args){
     void *diskBuffer = args->arg1;
     int sectors = (int)(long)args->arg2;
     int track = (int)(long)args->arg3;
     int first = (int)(long)args->arg4;
     int disk = (int)(long)args->arg5;
+
     if (diskBuffer == NULL || sectors <= 0 || track < 0 || first < 0 || first > 15 || disk < 0 || disk > 1){
+        // Make sure arguments are valid
         args->arg4 = (void *)(long)-1;
         return;
     }
     int status = kernelDiskOp(diskBuffer, sectors, track, first, disk, 0);
+    // arg4 is 0 even if the disk failed since the args were valid, disk err goes in arg1
     args->arg1 = (void *)(long)status;
     args->arg4 = (void *)(long)0;
 }
