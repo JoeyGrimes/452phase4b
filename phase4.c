@@ -4,7 +4,8 @@
  * This file implements the Phase 4 device drivers for the clock and the terminals,
  * Each device unit has its own driver process, which is the only process that calls waitDevice() on that unit.
  * The drivers talk to the syscall handlers through mailboxes: the clock driver wakes sleeping processes,
- * and each terminal driver sends output characters for TermWrite() and buffers input lines for TermRead().
+ * and each terminal driver buffers input lines for TermRead() and tells TermWrite when the terminal
+ * is ready, and each disk driver serves DiskSize/Read/Write reqs in the C-Scan order.
 */
 
 #include <stdio.h>
@@ -25,7 +26,7 @@ typedef struct SleepingProcess{
 
 typedef struct Terminal{
     int write; // mailbox ID used as a lock so only one write happens on this terminal at a time
-    int charMbox; // 1 slot mailbox holding the next character for the driver to send
+    int charMbox; // 1 slot mailbox the driver signals whenever the terminal is ready to send a char
     int lineMbox; // mailbox ID holding up to 10 finished input lines
     char lineBuf[MAXLINE]; // the input line currently being typed
     int lineLen; // number of characters in lineBuf so far
@@ -48,6 +49,7 @@ typedef struct Request{
     int function; // 0 for write, 1 for read
     int status;
     int mbox; //blocks until
+    int numTracks; // this is filled in by the driver for a diskSize request
 
 } Request;
 
@@ -150,16 +152,8 @@ int diskHandler(void *arg){
     int diskIdx = (int)(long)arg;
     Disk *currDisk = &Disks[diskIdx];
     int status;
-
-    // This figures out how many tracks it has
     USLOSS_DeviceRequest req;
-    req.opr  = USLOSS_DISK_TRACKS;
-    req.reg1 = &currDisk->numberOfTracks;
-    req.reg2 = NULL;
-    USLOSS_DeviceOutput(USLOSS_DISK_DEV, diskIdx, &req);
-    waitDevice(USLOSS_DISK_DEV, diskIdx, &status);
 
-    MboxSend(currDisk->mbox, NULL, 0);
 
     while (1){
         Request *closest = NULL; // lowst track at or past the head
@@ -169,6 +163,10 @@ int diskHandler(void *arg){
         for (int i = 0; i < MAXPROC; i++){
             Request *scan = &Requests[i];
             if (scan->blocked && scan->diskID == diskIdx){
+                if (scan->function == 2) {
+                    closest = scan;
+                    break;
+                }
 
                 if (lowest == NULL || scan->track < lowest->track){
                     lowest = scan;
@@ -189,6 +187,17 @@ int diskHandler(void *arg){
         // No requests, so block until 1 arrives then scan again
         if (currReq == NULL){
             MboxRecv(currDisk->wakeMbox, NULL, 0);
+            continue;
+        }
+
+        if (currReq->function == 2){
+            req.opr  = USLOSS_DISK_TRACKS;
+            req.reg1 = &currReq->numTracks;
+            req.reg2 = NULL;
+            USLOSS_DeviceOutput(USLOSS_DISK_DEV, diskIdx, &req);
+            waitDevice(USLOSS_DISK_DEV, diskIdx, &status);
+            currReq->blocked = 0;
+            MboxSend(currReq->mbox, NULL, 0);
             continue;
         }
 
@@ -258,10 +267,9 @@ int diskHandler(void *arg){
  * Name: handle_one_terminal_interrupt
  * Purpose: This method handles one status value from a terminal. If a character arrived, it is added to the
  * current line, and a finished line (newline or MAXLINE characters) is sent to the terminal's line mailbox;
- * lines past the 10th are dropped. If the terminal is ready to send and a writer has left a character in the
- * character mailbox, that character is sent. Both are checked because one status can report both at once.
- * Params: int unit, the terminal unit (0-3)
- *         int status, the status register value returned by waitDevice()
+ * lines past the 10th are dropped. If the terminal is ready to send, the driver signals the character
+ * mailbox so a waiting writer can send its next character. Both are checked because one status can report both at once
+ * int status, the status register value returned by waitDevice()
  * Returns: None
  */
 void handle_one_terminal_interrupt(int unit, int status){
@@ -279,13 +287,7 @@ void handle_one_terminal_interrupt(int unit, int status){
     }
 
     if (USLOSS_TERM_STAT_XMIT(status) == USLOSS_DEV_READY) {
-        char outChr;
-        if (MboxCondRecv(currTerminal->charMbox, &outChr, 1) == 1) {
-            // control register: 0x1 sends a char, 0x2 keeps receive interrupts on, 0x4 keeps transmit interrupts on,
-            // and the character itself goes in bits 8-15
-            int cr_val = 0x1 | 0x2 | 0x4 | ((unsigned char)outChr << 8);
-            USLOSS_DeviceOutput(USLOSS_TERM_DEV, unit, (void*)(long)cr_val);
-        }
+        MboxCondSend(currTerminal->charMbox, NULL, 0);
     }
 }
 
@@ -327,7 +329,16 @@ int kernelWrite(char* buffer, int bufferSize, int unitID){
 
     MboxSend(currTerminal->write, NULL, 0);
     for (int i = 0; i < bufferSize; i++){
-        MboxSend(currTerminal->charMbox, &buffer[i], 1);
+        int st;
+        while (1){
+            if (USLOSS_DeviceInput(USLOSS_TERM_DEV, unitID, &st) == USLOSS_DEV_OK &&
+                USLOSS_TERM_STAT_XMIT(st) == USLOSS_DEV_READY){
+                break;
+            }
+            MboxRecv(currTerminal->charMbox, NULL, 0);
+        }
+        int cr_val = 0x1 | 0x2 | 0x4 | ((unsigned char)buffer[i] << 8);
+        USLOSS_DeviceOutput(USLOSS_TERM_DEV, unitID, (void*)(long)cr_val);
     }
     MboxRecv(currTerminal->write, NULL, 0);
     return bufferSize;
@@ -411,9 +422,8 @@ void termReadHandler(USLOSS_Sysargs *args){
 
 /*
 Name: kernelDiskSize
-Purpose: fetches the size of a disk. It will wait until the disk's driver has read the
-track count, and the message it recieves is sent back so other callers down the road
-can get through too
+Purpose: fetches the size of a disk. It queues a DiskSize request for the disk's
+driver, which reads the track count from the disk, and blocks until the driver is done
 
 Params: int disk is th  disk unit (0-1)
 long *sectorSize, set to the number of bytes in a block
@@ -425,11 +435,17 @@ Returns: None
 void kernelDiskSize(int disk, long *sectorSize, long *blocksPerTrack, long *numTracks){
 
     // This waits until disk driver has the track count, and puts the message back for the next caller
-    MboxRecv(Disks[disk].mbox, NULL, 0);
-    MboxSend(Disks[disk].mbox, NULL, 0);
+    Request *req = &Requests[getpid() % MAXPROC];
+    req->diskID = disk;
+    req->function = 2;
+    req->status = 0;
+    req->blocked = 1;
+    MboxCondSend(Disks[disk].wakeMbox, NULL, 0);
+    MboxRecv(req->mbox, NULL, 0);
+
     *sectorSize = 512;
     *blocksPerTrack = 16;
-    *numTracks = Disks[disk].numberOfTracks;
+    *numTracks = req->numTracks;
 }
 
 /*
@@ -588,7 +604,7 @@ void phase4_init() {
 
     for (int i = 0; i < 4; i++){
         Terminals[i].write = MboxCreate(1, 0);
-        Terminals[i].charMbox = MboxCreate(1, 1);
+        Terminals[i].charMbox = MboxCreate(1, 0);
         Terminals[i].lineMbox = MboxCreate(10, MAXLINE);
         Terminals[i].lineLen = 0;
     }
